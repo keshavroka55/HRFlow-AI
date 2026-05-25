@@ -1,0 +1,415 @@
+// ====================== Prisma Schema ======================
+// AI-Powered HR Hiring SaaS Platform
+// Multi-tenant, PostgreSQL, UUIDs, Soft Delete, Audit Logs
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+// ====================== Enums ======================
+
+/// System user roles – restricts access levels
+enum Role {
+  hr_manager
+  admin
+}
+
+/// Type of employment offered (stable values, rarely changes)
+enum EmploymentType {
+  full_time
+  part_time
+  contract
+  internship
+  freelance
+}
+
+/// Interview format – used for scheduling & communication
+enum InterviewType {
+  phone
+  video
+  onsite
+  technical
+  other
+}
+
+/// Lifecycle state of an interview
+enum InterviewStatus {
+  scheduled
+  completed
+  cancelled
+  no_show
+}
+
+/// Purpose of an email template or log entry
+enum EmailType {
+  application_received
+  interview_invitation
+  offer_letter
+  rejection
+  custom
+}
+
+/// Delivery status of a sent email
+enum EmailStatus {
+  sent
+  delivered
+  failed
+  bounced
+}
+
+// ====================== Models ======================
+
+/// Organizations/workspaces using the platform (multi-tenancy)
+model Company {
+  id        String   @id @default(uuid()) @db.Uuid
+  name      String                                                 // Display name of the company
+  logoUrl   String?                                                // URL to company logo
+  website   String?                                                // Official website
+  industry  String?                                                // Industry vertical (optional)
+  createdAt DateTime @default(now())                               // Record creation timestamp
+  updatedAt DateTime @updatedAt                                    // Last modification timestamp
+
+  // Relationships
+  users           User[]                                            // Users belonging to this company
+  jobs            Job[]                                             // Job openings posted
+  pipelineStages  PipelineStage[]                                   // Custom hiring stages
+  emailTemplates  EmailTemplate[]                                   // Reusable email templates
+  activityLogs    ActivityLog[]                                     // Audit trail entries
+
+  @@map("companies")
+}
+
+/// HR professionals and administrators within a company
+model User {
+  id                     String    @id @default(uuid()) @db.Uuid
+  companyId              String    @db.Uuid                       // FK to Company
+  name                   String                                     // Full name
+  email                  String    @unique                          // Login email (unique across system)
+  passwordHash           String?                                    // Hashed password (null if OAuth)
+  role                   Role      @default(hr_manager)            // Permission level
+  bio                    String?                                    // Short bio (optional)
+  avatarUrl              String?                                    // Profile picture URL
+  
+  // OAuth / Email verification fields (kept from original schema)
+  googleId               String?   @unique @map("google_id")
+  emailVerified          Boolean   @default(false) @map("email_verified")
+  emailVerificationToken String?   @map("email_verification_token")
+  passwordResetToken     String?   @map("password_reset_token")
+  passwordResetExpiry    DateTime? @map("password_reset_expiry")
+  
+  createdAt              DateTime  @default(now())
+  updatedAt              DateTime  @updatedAt
+
+  // Relationships
+  company                 Company               @relation(fields: [companyId], references: [id])
+  createdJobs             Job[]                                              // Jobs created by this user
+  conductedInterviews     Interview[]                                        // Interviews where user is interviewer
+  notes                   Note[]                                             // Notes authored
+  createdEmailTemplates   EmailTemplate[]                                    // Templates authored
+  activityLogs            ActivityLog[]                                      // Actions performed
+  stageMovements          CandidateStageHistory[]                            // Stage changes performed
+
+  @@map("users")
+}
+
+/// Job openings created within a company
+model Job {
+  id                String         @id @default(uuid()) @db.Uuid
+  companyId         String         @db.Uuid                             // FK to Company
+  createdById       String         @db.Uuid                             // FK to User (creator)
+  title             String                                               // Job title
+  description       String                                               // Full job description (markdown/plain)
+  requirements      String?                                              // Requirements summary
+  experienceRequired Float?                                              // Minimum years of experience (numeric)
+  salaryRange       String?                                              // e.g. "$80k - $120k"
+  location          String?                                              // Job location (remote/hybrid/onsite)
+  employmentType    EmploymentType                                       // Type of employment
+  status            String         @default("open")                     // open | closed | draft | archived
+  deadline          DateTime?                                            // Application deadline (if any)
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  // Relationships
+  company    Company      @relation(fields: [companyId], references: [id])
+  creator    User         @relation("JobCreator", fields: [createdById], references: [id])
+  candidates Candidate[]                                                // Applicants for this job
+
+  @@index([companyId])
+  @@index([status])
+  @@index([deadline])
+  @@map("jobs")
+}
+
+/// Customizable hiring pipeline stages (per company)
+model PipelineStage {
+  id        String   @id @default(uuid()) @db.Uuid
+  companyId String   @db.Uuid                                 // FK to Company
+  name      String                                             // Display name (e.g. "Phone Screen")
+  position  Int                                                // Order in pipeline (1, 2, 3...)
+  color     String?                                            // Hex color for UI (e.g. "#3B82F6")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relationships
+  company             Company            @relation(fields: [companyId], references: [id])
+  candidates          Candidate[]                                  // Candidates currently in this stage
+  interviews          Interview[]                                  // Interviews scheduled in this stage
+  stageMovementsFrom  CandidateStageHistory[] @relation("FromStage") // Candidates moved FROM this stage
+  stageMovementsTo    CandidateStageHistory[] @relation("ToStage")   // Candidates moved TO this stage
+
+  @@unique([companyId, position])  // Ensure ordering per company is unique
+  @@map("pipeline_stages")
+}
+
+/// Main applicant record – soft-deletable
+model Candidate {
+  id              String    @id @default(uuid()) @db.Uuid
+  jobId           String    @db.Uuid                               // FK to Job
+  currentStageId  String    @db.Uuid                               // FK to PipelineStage (current stage)
+
+  fullName        String                                             // Candidate full name
+  email           String                                             // Contact email (not globally unique)
+  phone           String?                                            // Phone number (optional)
+
+  linkedinUrl     String?                                            // LinkedIn profile URL
+  portfolioUrl    String?                                            // Portfolio / personal website
+
+  resumeUrl       String?                                            // URL to stored resume (PDF/DOCX)
+
+  experienceYears Float?                                             // Total years of experience (extracted)
+  education       String?                                            // Highest degree or summary
+
+  aiScore         Float?                                             // Overall AI fit score (0-100)
+
+  status          String   @default("active")                       // active | rejected | hired | etc.
+  source          String?                                            // Referral, LinkedIn, Jobboard, etc.
+
+  appliedAt       DateTime?                                          // Timestamp when application was received
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+  deletedAt       DateTime?                                          // Soft delete timestamp (null = active)
+
+  // Relationships
+  job              Job                  @relation(fields: [jobId], references: [id])
+  currentStage     PipelineStage        @relation(fields: [currentStageId], references: [id])
+  skills           CandidateSkill[]                                  // Parsed skills
+  projects         CandidateProject[]                                // Portfolio projects
+  aiAnalyses       AiResumeAnalysis[]                                // AI scoring versions
+  interviews       Interview[]                                       // Scheduled interviews
+  notes            Note[]                                            // HR notes
+  attachments      Attachment[]                                      // Uploaded files
+  emailLogs        EmailLog[]                                        // Sent emails
+  stageHistory     CandidateStageHistory[]                           // Movement audit trail
+
+  @@index([email])
+  @@index([aiScore])
+  @@index([currentStageId])
+  @@index([jobId])
+  @@index([deletedAt])                     // For soft-delete queries
+  @@map("candidates")
+}
+
+/// Normalized storage of candidate skills
+model CandidateSkill {
+  id              String   @id @default(uuid()) @db.Uuid
+  candidateId     String   @db.Uuid                               // FK to Candidate
+  skillName       String                                            // e.g. "React"
+  yearsExperience Float?                                            // Years of experience with this skill
+  createdAt       DateTime @default(now())
+
+  // Relationships
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@index([skillName])
+  @@map("candidate_skills")
+}
+
+/// Portfolio / project entries for a candidate
+model CandidateProject {
+  id          String   @id @default(uuid()) @db.Uuid
+  candidateId String   @db.Uuid                                  // FK to Candidate
+  title       String                                               // Project name
+  description String?                                              // Short description
+  techStack   String?                                              // Comma-separated tech stack or JSON
+  projectUrl  String?                                              // Live project URL
+  githubUrl   String?                                              // GitHub repository URL
+  createdAt   DateTime @default(now())
+
+  // Relationships
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@map("candidate_projects")
+}
+
+/// AI analysis results – kept separate for versioning and performance
+model AiResumeAnalysis {
+  id              String   @id @default(uuid()) @db.Uuid
+  candidateId     String   @db.Uuid                                // FK to Candidate
+  overallScore    Float                                              // Aggregate score (0-100)
+  skillsScore     Float?                                             // Skills match score
+  experienceScore Float?                                             // Experience relevance score
+  projectScore    Float?                                             // Project quality score
+  educationScore  Float?                                             // Education score
+  strengths       String?                                            // Textual strengths (line-separated)
+  weaknesses      String?                                            // Textual weaknesses
+  summary         String?                                            // AI-generated summary
+  recommendation  String?                                            // "strong_hire", "consider", etc.
+  rawAiResponse   Json?                                              // Original AI response (full JSON)
+  analyzedAt      DateTime @default(now())                          // When analysis ran
+  createdAt       DateTime @default(now())
+
+  // Relationships
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@index([candidateId])
+  @@map("ai_resume_analysis")
+}
+
+/// Scheduled interviews with feedback storage
+model Interview {
+  id            String          @id @default(uuid()) @db.Uuid
+  candidateId   String          @db.Uuid                            // FK to Candidate
+  stageId       String          @db.Uuid                            // FK to PipelineStage
+  interviewerId String          @db.Uuid                            // FK to User (interviewer)
+  type          InterviewType                                       // Format
+  scheduledDate DateTime?                                           // When scheduled (null if not set)
+  meetingLink   String?                                             // Video conference link
+  status        InterviewStatus @default(scheduled)                 // Current state
+  feedback      String?                                             // Interviewer notes post-interview
+  rating        Float?                                              // Numeric rating from interviewer
+  createdAt     DateTime        @default(now())
+  updatedAt     DateTime        @updatedAt
+
+  // Relationships
+  candidate   Candidate      @relation(fields: [candidateId], references: [id])
+  stage       PipelineStage  @relation(fields: [stageId], references: [id])
+  interviewer User           @relation(fields: [interviewerId], references: [id])
+
+  @@index([scheduledDate])
+  @@index([interviewerId])
+  @@index([candidateId])
+  @@map("interviews")
+}
+
+/// Reusable email templates (company-scoped)
+model EmailTemplate {
+  id            String    @id @default(uuid()) @db.Uuid
+  companyId     String    @db.Uuid                               // FK to Company
+  createdById   String    @db.Uuid                               // FK to User (creator)
+  name          String                                              // Template display name
+  type          EmailType @default(custom)                         // Purpose
+  subject       String                                              // Email subject line
+  body          String                                              // HTML / text body
+  isAiGenerated Boolean   @default(false)                          // Whether AI wrote this
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  // Relationships
+  company  Company    @relation(fields: [companyId], references: [id])
+  creator  User       @relation("EmailTemplateCreator", fields: [createdById], references: [id])
+  emailLogs EmailLog[]                                              // Logs where this template was used
+
+  @@index([companyId])
+  @@map("email_templates")
+}
+
+/// Outbound email communication log
+model EmailLog {
+  id                String     @id @default(uuid()) @db.Uuid
+  candidateId       String     @db.Uuid                            // FK to Candidate
+  templateId        String?    @db.Uuid                            // FK to EmailTemplate (nullable)
+  type              EmailType                                      // Type of email sent
+  recipientEmail    String                                         // Address that received it
+  subject           String                                         // Actual subject used
+  body              String                                         // Actual body sent
+  status            EmailStatus                                    // Delivery status
+  providerMessageId String?                                        // ID from email provider (e.g. SendGrid)
+  sentAt            DateTime?                                      // When sent (null if queued)
+  createdAt         DateTime   @default(now())
+
+  // Relationships
+  candidate Candidate?      @relation(fields: [candidateId], references: [id])
+  template  EmailTemplate?  @relation(fields: [templateId], references: [id])
+
+  @@index([candidateId])
+  @@index([sentAt])
+  @@index([status])
+  @@map("email_logs")
+}
+
+/// Audit trail for stage movement (full history)
+model CandidateStageHistory {
+  id          String   @id @default(uuid()) @db.Uuid
+  candidateId String   @db.Uuid                               // FK to Candidate
+  fromStageId String?  @db.Uuid                               // FK to PipelineStage (nullable for first stage)
+  toStageId   String   @db.Uuid                               // FK to PipelineStage (destination)
+  movedById   String?  @db.Uuid                               // FK to User who performed move
+  reason      String?                                             // Optional note (e.g. "Passed screening")
+  createdAt   DateTime @default(now())
+
+  // Relationships – named to avoid ambiguity (two FK to same table)
+  candidate Candidate     @relation(fields: [candidateId], references: [id])
+  fromStage PipelineStage? @relation("FromStage", fields: [fromStageId], references: [id])
+  toStage   PipelineStage  @relation("ToStage", fields: [toStageId], references: [id])
+  movedBy   User?          @relation(fields: [movedById], references: [id])
+
+  @@index([candidateId])
+  @@index([movedById])
+  @@map("candidate_stage_history")
+}
+
+/// Internal HR notes attached to a candidate
+model Note {
+  id          String   @id @default(uuid()) @db.Uuid
+  candidateId String   @db.Uuid                               // FK to Candidate
+  userId      String   @db.Uuid                               // FK to User (author)
+  content     String                                             // Note text
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  // Relationships
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+  author    User      @relation(fields: [userId], references: [id])
+
+  @@map("notes")
+}
+
+/// Files uploaded against a candidate (resumes, portfolios, etc.)
+model Attachment {
+  id          String   @id @default(uuid()) @db.Uuid
+  candidateId String   @db.Uuid                             // FK to Candidate
+  fileName    String                                           // Original filename
+  fileUrl     String                                           // Storage URL (S3, etc.)
+  fileType    String                                           // MIME type (e.g. application/pdf)
+  uploadedAt  DateTime @default(now())
+
+  // Relationships
+  candidate Candidate @relation(fields: [candidateId], references: [id])
+
+  @@map("attachments")
+}
+
+/// Immutable activity log for compliance and monitoring
+model ActivityLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  companyId  String   @db.Uuid                              // FK to Company (tenant)
+  userId     String?  @db.Uuid                              // FK to User (nullable for system actions)
+  action     String                                             // e.g. "candidate_moved", "email_sent"
+  entityType String                                             // e.g. "candidate", "interview"
+  entityId   String                                             // UUID of the entity acted upon
+  metadata   Json?                                              // Arbitrary payload (e.g. { fromStage: "Screening", toStage: "HR Interview" })
+  createdAt  DateTime @default(now())
+
+  // Relationships
+  company Company @relation(fields: [companyId], references: [id])
+  user    User?   @relation(fields: [userId], references: [id])
+
+  @@index([companyId])
+  @@index([userId])
+  @@index([entityType, entityId])  // helps querying all actions on a specific entity
+  @@map("activity_logs")
+}
